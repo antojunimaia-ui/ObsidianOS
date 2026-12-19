@@ -119,15 +119,15 @@ export default function SetupWizard() {
           ),
       },
       {
-        desc: `Gravando chave de registro: HKEY_CURRENT_USER\\Software\\ObsidianOS\\Theme`,
+        desc: `Gravando chave de registro: HKEY_CURRENT_USER\\Software\\ObsidianOS\\Themes`,
         action: () => {
           kernel.regSetValue(
-            'HKEY_CURRENT_USER\\Software\\ObsidianOS\\Theme\\Mode',
+            'HKEY_CURRENT_USER\\Software\\ObsidianOS\\Themes\\CurrentTheme',
             'REG_SZ',
             themeMode
           );
           kernel.regSetValue(
-            'HKEY_CURRENT_USER\\Software\\ObsidianOS\\Theme\\AccentColor',
+            'HKEY_CURRENT_USER\\Software\\ObsidianOS\\Themes\\AccentColor',
             'REG_SZ',
             accentColor
           );

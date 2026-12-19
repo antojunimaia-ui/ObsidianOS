@@ -232,3 +232,14 @@
   border-top: 1px solid #3c3c3c;
   color: #ccc;
 }
+
+.reg-edit-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--bg-primary, #1e1e2e);
+  color: var(--text-primary, #e4e4e7);
+  border: 1px solid var(--accent, #6366f1);
+  border-radius: 3px;
+  padding: 1px 4px;
+  font: inherit;
+}

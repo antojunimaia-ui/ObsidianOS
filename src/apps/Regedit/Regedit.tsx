@@ -1,5 +1,6 @@
 import { useState, useMemo } from 'react';
 import { useRegistry } from '../../stores/registry';
+import type { RegistryEntry, RegistryValue } from '../../core/defaultRegistry';
 import './Regedit.css';
 
 // Build a nested tree representation of paths
@@ -72,8 +73,10 @@ const TreeItem = ({ node, isRoot = false, selectedPath, onSelect }: { node: Tree
 
 export default function RegeditApp() {
   const { hives } = useRegistry();
+  const setRegistryValue = useRegistry(s => s.setValue);
   const [selectedPath, setSelectedPath] = useState<string>('HKEY_LOCAL_MACHINE\\SOFTWARE\\ObsidianOS\\CurrentVersion');
   const [addressBar, setAddressBar] = useState(selectedPath);
+  const [editing, setEditing] = useState<{ name: string; draft: string } | null>(null);
   
   const allPaths = Object.keys(hives);
   const tree = useMemo(() => buildRegistryTree(allPaths), [allPaths]);
@@ -82,6 +85,23 @@ export default function RegeditApp() {
   const handleSelectPath = (path: string) => {
     setSelectedPath(path);
     setAddressBar(path);
+    setEditing(null);
+  };
+
+  const handleCommitEdit = (keyPath: string, name: string, type: RegistryEntry['type']) => {
+    if (!editing) return;
+    const raw = editing.draft;
+    let parsed: RegistryValue;
+    if (type === 'REG_DWORD' || type === 'REG_QWORD') {
+      const n = Number(raw);
+      parsed = Number.isFinite(n) ? n : 0;
+    } else if (type === 'REG_MULTI_SZ') {
+      parsed = raw.split('\n').filter(Boolean);
+    } else {
+      parsed = raw;
+    }
+    setRegistryValue(`${keyPath}\\${name}`, type, parsed);
+    setEditing(null);
   };
   
   // Get values for current path
@@ -167,8 +187,28 @@ export default function RegeditApp() {
                     </div>
                   </td>
                   <td>{data.type}</td>
-                  <td>
-                    {typeof data.value === 'object' ? JSON.stringify(data.value) : String(data.value)}
+                  <td
+                    title="Duplo clique para editar"
+                    onDoubleClick={() => setEditing({
+                      name,
+                      draft: Array.isArray(data.value) ? data.value.join('\n') : String(data.value),
+                    })}
+                  >
+                    {editing && editing.name === name ? (
+                      <input
+                        className="reg-edit-input"
+                        autoFocus
+                        value={editing.draft}
+                        onChange={(e) => setEditing({ name, draft: e.target.value })}
+                        onBlur={() => handleCommitEdit(selectedPath, name, data.type)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') handleCommitEdit(selectedPath, name, data.type);
+                          if (e.key === 'Escape') setEditing(null);
+                        }}
+                      />
+                    ) : (
+                      typeof data.value === 'object' ? JSON.stringify(data.value) : String(data.value)
+                    )}
                   </td>
                 </tr>
               ))}

@@ -66,3 +66,36 @@
   border-radius: 2px;
   z-index: 100;
 }
+
+.explorer-list {
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  gap: 2px;
+}
+.explorer-list-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  cursor: default;
+  user-select: none;
+}
+.explorer-list-item:hover {
+  background: var(--bg-hover);
+}
+.explorer-list-item.selected {
+  background: var(--bg-active);
+}
+.explorer-list-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.explorer-list-meta {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}

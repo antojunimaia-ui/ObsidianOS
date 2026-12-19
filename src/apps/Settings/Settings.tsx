@@ -32,6 +32,19 @@ export default function SettingsApp({ }: { windowId: string }) {
   const taskbarPosition = String(useRegistry(s => s.hives['HKEY_CURRENT_USER\\Software\\ObsidianOS\\Taskbar']?.Position?.value || 'bottom'));
   const taskbarAlignment = String(useRegistry(s => s.hives['HKEY_CURRENT_USER\\Software\\ObsidianOS\\Taskbar']?.Alignment?.value || 'center'));
 
+  const registry = useRegistry(s => s.hives);
+  const desktopReg = registry['HKEY_CURRENT_USER\\Software\\ObsidianOS\\Desktop'];
+  const explorerReg = registry['HKEY_CURRENT_USER\\Software\\ObsidianOS\\Explorer'];
+  const taskbarReg = registry['HKEY_CURRENT_USER\\Software\\ObsidianOS\\Taskbar'];
+  const memoryReg = registry['HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management'];
+  const setRegValue = (path: string, type: 'REG_DWORD' | 'REG_SZ', value: number | string) =>
+    useRegistry.getState().setValue(path, type, value);
+  const regBool = (key: Record<string, { value: unknown }> | undefined, name: string, fallback: boolean) => {
+    const v = key?.[name]?.value;
+    if (v === undefined || v === null) return fallback;
+    return !(v === 0 || v === '0' || v === false);
+  };
+
   const renderContent = () => {
     switch (activeSection) {
       case 'personalization':
@@ -166,6 +179,124 @@ export default function SettingsApp({ }: { windowId: string }) {
                   <option value="left">À esquerda</option>
                 </select>
               </div>
+
+              <div className="settings-toggle-row" style={{ marginTop: '16px' }}>
+                <div>
+                  <span className="settings-label">Tamanho da Barra</span>
+                  <span className="settings-desc">Altura da barra de tarefas</span>
+                </div>
+                <select
+                  className="settings-select"
+                  value={String(taskbarReg?.Size?.value || 'medium')}
+                  onChange={(e) => setRegValue('HKEY_CURRENT_USER\\Software\\ObsidianOS\\Taskbar\\Size', 'REG_SZ', e.target.value)}
+                >
+                  <option value="small">Pequena</option>
+                  <option value="medium">Média</option>
+                  <option value="large">Grande</option>
+                </select>
+              </div>
+
+              {([
+                ['AutoHide', 'Ocultar automaticamente', 'Recolhe a barra até uma faixa fina; revela ao passar o mouse'],
+                ['ShowSearch', 'Mostrar botão de pesquisa', 'Botão que abre a pesquisa do menu Iniciar'],
+                ['ShowTaskView', 'Mostrar Exibição de Tarefas', 'Botão de visão geral das janelas abertas'],
+                ['ShowWidgets', 'Mostrar Widgets', 'Painel com relógio, uptime e uso de RAM/CPU'],
+              ] as const).map(([name, label, desc]) => (
+                <div className="settings-toggle-row" style={{ marginTop: '16px' }} key={name}>
+                  <div>
+                    <span className="settings-label">{label}</span>
+                    <span className="settings-desc">{desc}</span>
+                  </div>
+                  <button
+                    className={`settings-toggle ${regBool(taskbarReg, name, true) ? 'on' : ''}`}
+                    onClick={() => setRegValue(
+                      `HKEY_CURRENT_USER\\Software\\ObsidianOS\\Taskbar\\${name}`,
+                      'REG_DWORD',
+                      regBool(taskbarReg, name, true) ? 0 : 1
+                    )}
+                  >
+                    <div className="toggle-thumb" />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div className="settings-card">
+              <h3>Área de Trabalho</h3>
+              <div className="settings-toggle-row">
+                <div>
+                  <span className="settings-label">Mostrar ícones da área de trabalho</span>
+                  <span className="settings-desc">Exibe ou oculta os ícones no desktop</span>
+                </div>
+                <button
+                  className={`settings-toggle ${regBool(desktopReg, 'ShowDesktopIcons', true) ? 'on' : ''}`}
+                  onClick={() => setRegValue(
+                    'HKEY_CURRENT_USER\\Software\\ObsidianOS\\Desktop\\ShowDesktopIcons',
+                    'REG_DWORD',
+                    regBool(desktopReg, 'ShowDesktopIcons', true) ? 0 : 1
+                  )}
+                >
+                  <div className="toggle-thumb" />
+                </button>
+              </div>
+              <div className="settings-toggle-row" style={{ marginTop: '16px' }}>
+                <div>
+                  <span className="settings-label">Tamanho dos ícones</span>
+                  <span className="settings-desc">Tamanho e espaçamento da grade do desktop</span>
+                </div>
+                <select
+                  className="settings-select"
+                  value={String(desktopReg?.IconSize?.value ?? 48)}
+                  onChange={(e) => setRegValue('HKEY_CURRENT_USER\\Software\\ObsidianOS\\Desktop\\IconSize', 'REG_DWORD', Number(e.target.value))}
+                >
+                  <option value="32">Pequeno</option>
+                  <option value="48">Médio</option>
+                  <option value="80">Grande</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="settings-card">
+              <h3>Explorador de Arquivos</h3>
+              {([
+                ['ShowHiddenFiles', 'Mostrar arquivos ocultos', 'Exibe itens com atributo oculto'],
+                ['ShowFileExtensions', 'Mostrar extensões de arquivo', 'Exibe a extensão no nome dos arquivos'],
+              ] as const).map(([name, label, desc]) => (
+                <div className="settings-toggle-row" style={{ marginTop: '12px' }} key={name}>
+                  <div>
+                    <span className="settings-label">{label}</span>
+                    <span className="settings-desc">{desc}</span>
+                  </div>
+                  <button
+                    className={`settings-toggle ${regBool(explorerReg, name, name === 'ShowFileExtensions') ? 'on' : ''}`}
+                    onClick={() => {
+                      const fallback = name === 'ShowFileExtensions';
+                      setRegValue(
+                        `HKEY_CURRENT_USER\\Software\\ObsidianOS\\Explorer\\${name}`,
+                        'REG_DWORD',
+                        regBool(explorerReg, name, fallback) ? 0 : 1
+                      );
+                    }}
+                  >
+                    <div className="toggle-thumb" />
+                  </button>
+                </div>
+              ))}
+              <div className="settings-toggle-row" style={{ marginTop: '16px' }}>
+                <div>
+                  <span className="settings-label">Exibição padrão</span>
+                  <span className="settings-desc">Modo inicial das pastas do Explorer</span>
+                </div>
+                <select
+                  className="settings-select"
+                  value={String(explorerReg?.DefaultView?.value ?? 'details')}
+                  onChange={(e) => setRegValue('HKEY_CURRENT_USER\\Software\\ObsidianOS\\Explorer\\DefaultView', 'REG_SZ', e.target.value)}
+                >
+                  <option value="details">Detalhes</option>
+                  <option value="list">Lista</option>
+                  <option value="grid">Grade</option>
+                </select>
+              </div>
             </div>
           </div>
         );
@@ -202,6 +333,43 @@ export default function SettingsApp({ }: { windowId: string }) {
                   className="settings-slider"
                 />
                 <span>{brightness}%</span>
+              </div>
+            </div>
+            <div className="settings-card">
+              <h3>Memória Virtual</h3>
+              <div className="settings-toggle-row">
+                <div>
+                  <span className="settings-label">Habilitar memória virtual</span>
+                  <span className="settings-desc">Permite exceder a RAM física até o limite de paginação</span>
+                </div>
+                <button
+                  className={`settings-toggle ${regBool(memoryReg, 'VirtualMemoryEnabled', true) ? 'on' : ''}`}
+                  onClick={() => setRegValue(
+                    'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\VirtualMemoryEnabled',
+                    'REG_DWORD',
+                    regBool(memoryReg, 'VirtualMemoryEnabled', true) ? 0 : 1
+                  )}
+                >
+                  <div className="toggle-thumb" />
+                </button>
+              </div>
+              <div className="settings-toggle-row" style={{ marginTop: '16px' }}>
+                <div>
+                  <span className="settings-label">Limite do arquivo de paginação (MB)</span>
+                  <span className="settings-desc">Valor inválido ou 0 usa o padrão seguro (16384 MB)</span>
+                </div>
+                <input
+                  type="number"
+                  className="settings-select"
+                  style={{ width: '110px' }}
+                  min={0}
+                  value={String(memoryReg?.PagingFileLimit?.value ?? 16384)}
+                  onChange={(e) => setRegValue(
+                    'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PagingFileLimit',
+                    'REG_DWORD',
+                    Number(e.target.value) || 0
+                  )}
+                />
               </div>
             </div>
             <div className="settings-card">

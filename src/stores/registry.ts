@@ -22,9 +22,16 @@ interface RegistryState {
 
 export const useRegistry = create<RegistryState>((set, get) => {
 
-  // Atualiza com a snapshot sempre que o kernel persiste o registry
+  // Atualiza com a snapshot sempre que o kernel persiste o registry.
+  // O kernel muta o objeto interno in-place; clonamos o mapa e cada chave para
+  // que seletores de chave (ex.: s.hives['...\\Desktop']) mudem de identidade
+  // e os componentes re-renderizem imediatamente.
   kernel.on('registry:snapshot', (hives: Record<string, Record<string, RegistryEntry>>) => {
-    set({ hives });
+    const next: Record<string, Record<string, RegistryEntry>> = {};
+    for (const key of Object.keys(hives)) {
+      next[key] = { ...hives[key] };
+    }
+    set({ hives: next });
   });
 
   // Atualiza no boot reset

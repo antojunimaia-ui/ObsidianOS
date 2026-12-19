@@ -50,7 +50,7 @@ export const useUserStore = create<UserState>()(
 
         // FALLBACK PARA LOGIN LOCAL (Se falhar a nuvem ou offline)
         const profile = get().userProfiles.find(
-          p => p.username.toLowerCase() === username.toLowerCase() && p.password === password
+          p => p.username.toLowerCase() === username.toLowerCase() && (p.password ?? '') === password
         );
 
         if (profile) {

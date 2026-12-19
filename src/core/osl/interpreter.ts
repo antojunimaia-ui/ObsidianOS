@@ -45,6 +45,11 @@ export class Interpreter {
     this.cleanups = [];
   }
 
+  /** Resolve caminho de binario: nome simples -> System32. */
+  private resolveBinPath(p: string): string {
+    return p.indexOf('\\') !== -1 ? p : 'C:\\ObsidianOS\\System32\\' + p;
+  }
+
   private setupGlobals() {
     this.globals.define('print', (args: any[]) => {
       console.log(...args);
@@ -395,14 +400,28 @@ export class Interpreter {
         throw new ReturnValue(args[0] ?? 0);
       }
       case 'spawn': {
-        // system::spawn(path, argStr) — executa binário OSL como subprocesso e aguarda
-        const binPath   = String(args[0] ?? '');
+        // system::spawn(path, argStr) — executa um binário e aguarda o término
+        const binPath   = this.resolveBinPath(String(args[0] ?? ''));
         const argStr    = String(args[1] ?? '');
         const spawnArgs = argStr !== '' ? [argStr] : [];
         const parentProc = kernel.getProcess(this.pid);
         const spawnPid  = kernel.createProcess(binPath, binPath, '⚙️', parentProc?.windowId);
         if (spawnPid === -1) throw new Error(`spawn: failed to create process for '${binPath}'`);
         await kernel.executeBinaryWithArgs(spawnPid, binPath, spawnArgs, this.pid);
+        return spawnPid;
+      }
+      case 'spawn_async': {
+        // system::spawn_async(path, argStr) — cria subprocesso sem aguardar o
+        // término (usado por smss/wininit para subsistemas de vida longa).
+        const binPath   = this.resolveBinPath(String(args[0] ?? ''));
+        const argStr    = String(args[1] ?? '');
+        const spawnArgs = argStr !== '' ? [argStr] : [];
+        const baseName  = binPath.split('\\').pop() || binPath;
+        const parentProc = kernel.getProcess(this.pid);
+        const spawnPid  = kernel.createProcess(baseName, baseName, '⚙️', parentProc?.windowId);
+        if (spawnPid === -1) throw new Error(`spawn_async: failed to create process for '${binPath}'`);
+        kernel.executeBinary(spawnPid, binPath, spawnArgs).catch((e: unknown) =>
+          kernel.log('ERROR', 'OSL', 'spawn_async: ' + (e instanceof Error ? e.message : String(e))));
         return spawnPid;
       }
       case 'win_create': {
@@ -513,6 +532,31 @@ export class Interpreter {
       }
       case 'is_authenticated': {
         return !kernel.sysIsLocked();
+      }
+      case 'svc_list': {
+        const svcs = kernel.getAllServices();
+        let out = 'NOME' + ' '.repeat(20) + 'STATUS' + ' '.repeat(6) + 'INICIO\n';
+        for (const s of svcs) {
+          out += String(s.name) + ' '.repeat(Math.max(1, 24 - String(s.name).length))
+            + String(s.status) + ' '.repeat(Math.max(1, 12 - String(s.status).length))
+            + String(s.startType) + '\n';
+        }
+        return out.trimEnd();
+      }
+      case 'svc_status': {
+        const svc = kernel.getService(String(args[0] ?? ''));
+        if (!svc) return 'Servico nao encontrado: ' + args[0];
+        return JSON.stringify(svc, null, 2);
+      }
+      case 'svc_start': {
+        const name = String(args[0] ?? '');
+        if (!name) return false;
+        return kernel.scmCommand('start', name);
+      }
+      case 'svc_stop': {
+        const name = String(args[0] ?? '');
+        if (!name) return false;
+        return kernel.scmCommand('stop', name);
       }
       default:
         throw new Error(`Unknown system call: system::${expr.method}`);

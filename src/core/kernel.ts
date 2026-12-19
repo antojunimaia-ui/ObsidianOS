@@ -9,6 +9,11 @@ import { v4 as uuidv4 } from 'uuid';
 import type { Process, ProcessPriority, Signal, WindowState, FileSystemNode, SystemTheme, UserProfile, PartitionTable, PartitionEntry, BootConfig, BootEntry } from '../types';
 import { defaultNodes, makeFile, makeDir } from './defaultFileSystem';
 import { defaultRegistry, type RegistryEntry, type RegistryValue } from './defaultRegistry';
+import {
+  REGISTRY_HIVES, CONFIG_DIR, hiveNameForKeyPath, isRegistryHivePath,
+  filterRegistryByHive, parseHive, serializeHive, resolveFileAssociationInRegistry,
+  type RegistryHiveName, type RegistryHiveDef, type FileAssociation,
+} from './registryHives';
 import { opfsDriver, type OPFSDriver } from './opfsDriver';
 
 import { Lexer } from './osl/lexer';
@@ -27,6 +32,26 @@ import { PmMemoryManager } from './kernel/pmem';
 import { encodePmData } from './pm/address-space';
 import { PmAddressSpace } from './pm/address-space';
 import { base64ToBytes } from './pm/codec';
+
+// Native DLL dependency table (load order: dependencies first).
+// Keys are lower-case file names; values are dependency DLL names.
+const DLL_DEPENDENCIES: Record<string, string[]> = {
+  'ntdll.dll': [],
+  'hal.dll': [],
+  'kernel32.dll': ['ntdll.dll'],
+  'gdi32.dll': ['ntdll.dll'],
+  'user32.dll': ['ntdll.dll', 'gdi32.dll'],
+};
+const SYSTEM32_DIR = 'C:\\ObsidianOS\\System32\\';
+
+function resolveDllPath(pathOrName: string): string {
+  return pathOrName.includes('\\') ? pathOrName : SYSTEM32_DIR + pathOrName;
+}
+
+const ENV_REGISTRY_KEY = 'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment';
+const MEMORY_REGISTRY_KEY = 'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management';
+const THEME_REGISTRY_KEY = 'HKEY_CURRENT_USER\\Software\\ObsidianOS\\Themes';
+const DESKTOP_REGISTRY_KEY = 'HKEY_CURRENT_USER\\Software\\ObsidianOS\\Desktop';
 
 // Re-exported so existing importers (e.g. BSOD.tsx) keep working.
 export type {
@@ -111,6 +136,7 @@ class Kernel {
 
   // ── Registry ───────────────────────────────────────────────────────────────
   private _registry: Record<string, Record<string, RegistryEntry>> = {};
+  private _legacyRegistrySeed: Record<string, Record<string, RegistryEntry>> | null = null;
 
   // ── System State ───────────────────────────────────────────────────────────
   // Owned by SystemState (src/core/kernel/system-state.ts).
@@ -134,7 +160,7 @@ class Kernel {
       onMemoryExhausted: (used, total) => {
         this.triggerBSOD({
           stopCode: 'MEMORY_MANAGEMENT',
-          technicalInfo: `Physical memory exhausted. Used: ${used}MB / Total: ${total}MB`,
+          technicalInfo: `Memory commit limit exhausted. Used: ${used}MB / Limit: ${total}MB`,
           failedComponent: 'ntoskrnl.exe',
           bugCheckCode: '0x0000001A',
           parameters: ['0x00000417', '0x00000000', '0x00000000', '0x00000000'],
@@ -189,6 +215,10 @@ class Kernel {
         // (first boot, or browser without OPFS support)
         this.fsDeepReformat();
       }
+
+      // Registry hives live in the VFS: after disk hydration they are
+      // re-read (and seeded from defaults/legacy if missing or corrupt).
+      this._reloadRegistryFromDisk();
 
       // PM depends on the file: OS memory geometry comes from system.pmem.
       // No image (even after repair) → no boot.
@@ -357,10 +387,9 @@ class Kernel {
       this.createProcess('dwm.osl', 'Desktop Window Manager', '🖥️');
     }
 
-    const searchHost = this.fsGetNode('C:\\ObsidianOS\\System32\\SearchHost.obx');
-    if (searchHost) {
-      this.createProcess('SearchHost.obx', 'Search Host', '🔍');
-    }
+    // SearchHost e demais servicos sao iniciados pelo SCM (services.obx)
+    // a partir da hive HKLM\SYSTEM\CurrentControlSet\Services (Fase 3).
+    // Nenhum processo de servico e criado diretamente aqui.
 
     // Check OOBE flag — if SetupInProgress is set, go to setup wizard first
     const setupInProgress = this.regGetValue('HKEY_LOCAL_MACHINE\\SYSTEM\\Setup\\SetupInProgress');
@@ -433,57 +462,223 @@ class Kernel {
   }
 
   // ========== Registry Init ==========
+  //
+  // O registro e carregado das hives em C:\ObsidianOS\System32\config\
+  // (SYSTEM, SOFTWARE, SAM, SECURITY, DEFAULT). defaultRegistry e apenas
+  // a semente para hives ausentes/corrompidas. Cada mutacao grava o
+  // arquivo da hive correspondente via write-through no VFS/OPFS.
+
+  private _readLegacyRegistry(): Record<string, Record<string, RegistryEntry>> | null {
+    if (typeof window === 'undefined' || typeof localStorage === 'undefined') return null;
+    for (const key of ['obsidianos-registry-v2', 'webos-registry-v2', 'webos-registry']) {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw);
+        const candidate = parsed?.state?.hives || parsed;
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          return candidate as Record<string, Record<string, RegistryEntry>>;
+        }
+      } catch {
+        // payload legado corrompido: tenta o proximo
+      }
+    }
+    return null;
+  }
+
+  private _writeHiveFile(hive: RegistryHiveDef, content: string) {
+    const existing = this._filesystem.get(hive.path);
+    let node: FileSystemNode;
+    if (existing && existing.type === 'file') {
+      existing.content = content;
+      existing.size = content.length;
+      existing.modifiedAt = Date.now();
+      node = existing;
+    } else {
+      const template = defaultNodes[hive.path];
+      node = template
+        ? { ...template, content, size: content.length, modifiedAt: Date.now() }
+        : makeFile(hive.path, hive.name, CONFIG_DIR, 'dat', content);
+    }
+    this._filesystem.set(hive.path, node);
+    if (this._diskDriver) {
+      this._diskDriver.writeContent(hive.path, content).then(() => this._diskDriver!.writeMeta(node));
+    }
+    this._persistFileSystem();
+  }
+
+  private _loadRegistryFromHives(legacySource: Record<string, Record<string, RegistryEntry>> | null = null) {
+    const loaded: Record<string, Record<string, RegistryEntry>> = {};
+    for (const hive of REGISTRY_HIVES) {
+      const node = this._filesystem.get(hive.path);
+      let parsed = node && node.type === 'file' ? parseHive(node.content) : null;
+      if (!parsed) {
+        // Semeia do legado (migracao) ou dos defaults
+        const source = legacySource || defaultRegistry;
+        parsed = filterRegistryByHive(source, hive.name);
+        if (legacySource) {
+          // Mantem chaves novas dos defaults que o legado ainda nao conhecia
+          parsed = { ...filterRegistryByHive(defaultRegistry, hive.name), ...parsed };
+        }
+        this._writeHiveFile(hive, serializeHive(hive.name, parsed));
+      } else {
+        // Upgrade de semente: adiciona chaves/valores novos sem sobrescrever
+        // o que o usuario/OS ja gravou na hive.
+        const defaults = filterRegistryByHive(defaultRegistry, hive.name);
+        let changed = false;
+        for (const [keyPath, vals] of Object.entries(defaults)) {
+          if (!parsed[keyPath]) {
+            parsed[keyPath] = {};
+            changed = true;
+          }
+          for (const [valName, entry] of Object.entries(vals)) {
+            if (!(valName in parsed[keyPath])) {
+              parsed[keyPath][valName] = {
+                type: entry.type,
+                value: Array.isArray(entry.value) ? [...entry.value] : entry.value,
+              };
+              changed = true;
+            }
+          }
+        }
+        if (changed) this._writeHiveFile(hive, serializeHive(hive.name, parsed));
+      }
+      Object.assign(loaded, parsed);
+    }
+    this._registry = loaded;
+    this._applyRuntimeSettingsFromRegistry();
+    this.emit('registry:snapshot', this._registry);
+  }
+
+  /** Aplica ao runtime (RAM virtual e tema) os valores correntes da hive. */
+  private _applyRuntimeSettingsFromRegistry() {
+    this._applyMemoryConfigFromRegistry();
+    this._applyThemeFromRegistry();
+  }
+
+  private _applyMemoryConfigFromRegistry() {
+    const key = this._registry[MEMORY_REGISTRY_KEY];
+    if (!key) return;
+    const num = (name: string): number | undefined => {
+      const entry = key[name];
+      if (!entry) return undefined;
+      const raw = entry.value;
+      if (typeof raw === 'number') return raw;
+      if (typeof raw === 'string' && raw.trim() !== '') return Number(raw);
+      return 0; // invalido: deixa o ResourceManager cair no fallback seguro
+    };
+    const physicalMB = num('PhysicalMemoryMB');
+    const pagingLimitMB = num('PagingFileLimit');
+    const enabledRaw = key['VirtualMemoryEnabled']?.value;
+    const enabled = enabledRaw === undefined
+      ? undefined
+      : !(enabledRaw === 0 || enabledRaw === '0' || enabledRaw === false);
+    this._resourcesMgr.configureVirtualMemory({
+      physicalMB: physicalMB !== undefined && Number.isFinite(physicalMB) && physicalMB > 0 ? physicalMB : undefined,
+      enabled,
+      pagingLimitMB,
+    });
+  }
+
+  /** Sistema de tema real espelhado no registro (hive DEFAULT). */
+  private _applyThemeFromRegistry() {
+    const themeKey = this._registry[THEME_REGISTRY_KEY];
+    const desktopKey = this._registry[DESKTOP_REGISTRY_KEY];
+    if (!themeKey && !desktopKey) return;
+    const current = this._system.getTheme();
+    const patch: Partial<SystemTheme> = {};
+
+    const mode = themeKey?.['CurrentTheme']?.value;
+    if ((mode === 'dark' || mode === 'light') && mode !== current.mode) patch.mode = mode;
+    const accent = themeKey?.['AccentColor']?.value;
+    if (typeof accent === 'string' && accent && accent !== current.accentColor) patch.accentColor = accent;
+    const trans = themeKey?.['TransparencyEnabled']?.value;
+    if (trans !== undefined) {
+      const on = !(trans === 0 || trans === '0' || trans === false);
+      if (on !== current.transparency) patch.transparency = on;
+    }
+    const anim = themeKey?.['AnimationSpeed']?.value;
+    if (anim === 'slow' || anim === 'normal' || anim === 'fast' || anim === 'none') {
+      if (anim !== current.animationSpeed) patch.animationSpeed = anim;
+    }
+    const wallpaper = desktopKey?.['Wallpaper']?.value;
+    if (typeof wallpaper === 'string' && wallpaper && wallpaper !== current.wallpaper) {
+      patch.wallpaper = wallpaper;
+    }
+    if (Object.keys(patch).length > 0) {
+      this._system.setTheme(patch);
+    }
+  }
+
+  private _syncThemeToRegistry(updates: Partial<SystemTheme>) {
+    if (typeof window === 'undefined') return;
+    if (updates.mode !== undefined) {
+      this.regSetValue(`${THEME_REGISTRY_KEY}\\CurrentTheme`, 'REG_SZ', updates.mode);
+    }
+    if (updates.accentColor !== undefined) {
+      this.regSetValue(`${THEME_REGISTRY_KEY}\\AccentColor`, 'REG_SZ', updates.accentColor);
+    }
+    if (updates.transparency !== undefined) {
+      this.regSetValue(`${THEME_REGISTRY_KEY}\\TransparencyEnabled`, 'REG_DWORD', updates.transparency ? 1 : 0);
+    }
+    if (updates.animationSpeed !== undefined) {
+      this.regSetValue(`${THEME_REGISTRY_KEY}\\AnimationSpeed`, 'REG_SZ', updates.animationSpeed);
+    }
+    if (updates.wallpaper !== undefined) {
+      this.regSetValue(`${DESKTOP_REGISTRY_KEY}\\Wallpaper`, 'REG_SZ', updates.wallpaper);
+    }
+  }
+
+  private _isRuntimeSettingsKey(keyPath: string): boolean {
+    return keyPath === MEMORY_REGISTRY_KEY
+      || keyPath === THEME_REGISTRY_KEY
+      || keyPath === DESKTOP_REGISTRY_KEY;
+  }
+
+  private _applySetupFlagCorrection(): boolean {
+    if (typeof window === 'undefined' || typeof localStorage === 'undefined') return false;
+    if (localStorage.getItem('obsidianos-setup-completed') !== 'true') return false;
+    const setupKey = 'HKEY_LOCAL_MACHINE\\SYSTEM\\Setup';
+    const current = this._registry[setupKey];
+    const alreadyDone = current
+      && current['SetupInProgress']?.value === 0
+      && current['OOBEInProgress']?.value === 0;
+    if (alreadyDone) return false;
+    if (!this._registry[setupKey]) this._registry[setupKey] = {};
+    this._registry[setupKey]['SetupInProgress'] = { type: 'REG_DWORD', value: 0 };
+    this._registry[setupKey]['OOBEInProgress']  = { type: 'REG_DWORD', value: 0 };
+    return true;
+  }
+
   private _initRegistry() {
     if (typeof window === 'undefined') {
       this._registry = JSON.parse(JSON.stringify(defaultRegistry));
+      this._applyRuntimeSettingsFromRegistry();
       return;
     }
 
-    let loaded = false;
+    // Hives sao a fonte de verdade; localStorage antigo so alimenta migracao.
+    const legacy = this._readLegacyRegistry();
+    this._legacyRegistrySeed = legacy;
+    this._loadRegistryFromHives(legacy);
 
-    // Try to load ObsidianOS V2 registry first
-    const savedRegV2 = localStorage.getItem('obsidianos-registry-v2');
-    if (savedRegV2) {
-      try {
-        this._registry = JSON.parse(savedRegV2);
-        loaded = true;
-      } catch (e) {
-        console.error('Failed to parse obsidianos-registry-v2, attempting legacy migration.', e);
-      }
-    }
-
-    // If not loaded from V2, try to migrate from legacy
-    if (!loaded) {
-      const legacyReg = localStorage.getItem('webos-registry-v2') || localStorage.getItem('webos-registry');
-      if (legacyReg) {
-        try {
-          const parsed = JSON.parse(legacyReg);
-          this._registry = parsed?.state?.hives || parsed;
-          this._persistRegistry();
-          loaded = true;
-        } catch (e) {
-          console.error('Failed to parse legacy registry, falling back to default.', e);
-        }
-      }
-    }
-
-    // If still not loaded, use default registry
-    if (!loaded) {
-      this._registry = JSON.parse(JSON.stringify(defaultRegistry));
+    if (this._applySetupFlagCorrection()) {
       this._persistRegistry();
     }
+  }
 
-    // ── Setup flag correction ──────────────────────────────────────────────
-    // If setup was already completed (localStorage flag), ensure the registry
-    // reflects that — even if the saved registry still has SetupInProgress = 1
-    // (e.g. from a previous session before this fix was applied).
-    if (localStorage.getItem('obsidianos-setup-completed') === 'true') {
-      const setupKey = 'HKEY_LOCAL_MACHINE\\SYSTEM\\Setup';
-      if (!this._registry[setupKey]) this._registry[setupKey] = {};
-      this._registry[setupKey]['SetupInProgress'] = { type: 'REG_DWORD', value: 0 };
-      this._registry[setupKey]['OOBEInProgress']  = { type: 'REG_DWORD', value: 0 };
+  /** Re-sincroniza o registro em memoria apos hidratar o VFS do OPFS. */
+  private _reloadRegistryFromDisk() {
+    if (typeof window === 'undefined') return;
+    this._loadRegistryFromHives(this._legacyRegistrySeed);
+    if (this._applySetupFlagCorrection()) {
+      this._persistRegistry('SYSTEM');
     }
-    // ──────────────────────────────────────────────────────────────────────
+    // Registro legado em localStorage foi absorvido pelas hives.
+    this._legacyRegistrySeed = null;
+    localStorage.removeItem('obsidianos-registry-v2');
+    localStorage.removeItem('webos-registry-v2');
+    localStorage.removeItem('webos-registry');
   }
 
   // ========== System Process Init ==========
@@ -673,6 +868,7 @@ class Kernel {
 
   sysSetTheme(updates: Partial<SystemTheme>) {
     this._system.setTheme(updates);
+    this._syncThemeToRegistry(updates);
   }
 
   sysSetVolume(volume: number) {
@@ -733,6 +929,28 @@ class Kernel {
 
   updateServiceStatus(name: string, status: ServiceEntry['status'], error?: string) {
     this._resourcesMgr.updateServiceStatus(name, status, error);
+  }
+
+  setServicePid(name: string, pid: number) {
+    this._resourcesMgr.setServicePid(name, pid);
+  }
+
+  /**
+   * Ponte fina para o SCM (services.obx): envia um comando start/stop via IPC.
+   * A logica de servico vive no artefato — aqui so ha roteamento.
+   */
+  scmCommand(method: string, name: string): boolean {
+    const scm = this._processesByName.get('services.obx')
+      || Array.from(this._processes.values()).find(p => {
+        const n = p.name || '';
+        return n === 'services.obx' || n.toLowerCase().endsWith('\\services.obx');
+      });
+    if (!scm) {
+      this.log('WARN', 'SCM', `scmCommand(${method}:${name}) — SCM nao esta em execucao`);
+      return false;
+    }
+    this.emit(`ipc:${scm.pid}:scm:command`, { from: -1, data: { method, name, ts: Date.now() } });
+    return true;
   }
 
   // ========== BSOD (delegated to FaultManager) ==========
@@ -1232,6 +1450,7 @@ class Kernel {
     this.log('INFO', 'ExecutionEngine', `Executing binary: ${path} [PID:${pid}]`);
 
     // System Calls Definition
+    const loadedLibraries = new Set<string>();
     const OS: Record<string, any> = {
       pid,
       args,
@@ -1251,6 +1470,7 @@ class Kernel {
       createProcess:   (n: string, t: string, i: string) => this.createProcess(n, t, i),
       spawn:           (n: string, t: string, i: string, binPath: string) => this.createProcess(n, t, i, undefined, binPath),
       allocateMemory:  (mb: number, name: string) => this.allocateMemory(mb, name),
+      freeMemory:      (mb: number) => this.freeMemory(mb),
       // ── Dynamic Process Registration (populated by system processes themselves) ──
       registerCritical: (stopCode: string, technical: string, component: string, bugCheck: string) => {
         this._faults.registerCritical(proc.name, { stopCode, technical, component: component || proc.name, bugCheck });
@@ -1286,24 +1506,41 @@ class Kernel {
       registerService: (entry: any) => this.registerService({ dependencies: [], restartCount: 0, ...entry }),
       // ── Libraries ─────────────────────────────────────────────────────────
       loadLibrary: (dllPath: string): boolean => {
-        const dllNode = this.fsGetNode(dllPath);
+        const fullPath = resolveDllPath(dllPath);
+        if (loadedLibraries.has(fullPath.toLowerCase())) return true;
+        const dllNode = this.fsGetNode(fullPath);
         if (!dllNode || !dllNode.content) return false;
+        // Dependencies first (e.g. kernel32 -> ntdll)
+        const deps = DLL_DEPENDENCIES[dllNode.name.toLowerCase()] || [];
+        for (const dep of deps) {
+          if (!OS.loadLibrary(dep)) {
+            this.log('ERROR', 'ExecutionEngine', `loadLibrary: dependency ${dep} of ${dllNode.name} failed`);
+            return false;
+          }
+        }
         try {
           const dllFn = new Function('OS', 'kernel', `"use strict";\n${dllNode.content}`);
           dllFn(OS, this);
+          loadedLibraries.add(fullPath.toLowerCase());
           return true;
         } catch (e: any) {
-          this.log('ERROR', 'ExecutionEngine', `loadLibrary failed for ${dllPath}: ${e.message}`);
+          this.log('ERROR', 'ExecutionEngine', `loadLibrary failed for ${fullPath}: ${e.message}`);
           return false;
         }
       },
       // ── Resources ─────────────────────────────────────────────────────────
       getResources:  () => this.resources,
-      getEnv:        (key: string) => key === 'OS' ? 'ObsidianOS_NT' : key === 'USER' ? this._system.getCurrentUser().username : '',
+      getEnv:        (key: string) => this.getEnvironmentVariable(key) ?? '',
+      setEnv:        (key: string, value: string | null) => this.setEnvironmentVariable(key, value),
+      getEnvStrings: () => this.getEnvironmentStrings(),
       getUserProfiles: () => this.sysGetUserProfiles(),
       getTimestamp:  () => Date.now(),
       ping:          () => ({ status: 'ok', latency: Math.floor(Math.random() * 20) + 1 }),
       wait:          (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)),
+      setServicePid: (name: string, pid: number) => this.setServicePid(name, pid),
+      scmCommand:    (method: string, name: string) => this.scmCommand(method, name),
+      notify:        (title: string, message: string, type?: string) =>
+        this.emit('system:notification', { title, message, type: type || 'info' }),
       stdin: {
         read: () => this.readStdin(pid),
       },
@@ -1325,6 +1562,10 @@ class Kernel {
       Registry: {
         GetValue: (key: string, val: string) => this.regGetValue(`${key}\\${val}`),
         SetValue: (key: string, val: string, type: any, value: any) => this.regSetValue(`${key}\\${val}`, type, value),
+        DeleteValue: (key: string, val: string) => this.regDeleteValue(`${key}\\${val}`),
+        GetSubKeys: (key: string) => this.regGetSubKeys(key),
+        KeyExists: (key: string) => this.regKeyExists(key),
+        GetValueType: (key: string, val: string) => this._registry[key]?.[val]?.type,
       },
       User: {
         IsAuthenticated: () => !this._system.locked && this._isInitialized,
@@ -1359,14 +1600,14 @@ class Kernel {
     const sdkFolder     = path.startsWith('C:\\ObsidianOS\\SDK');
     const progFiles     = path.startsWith('C:\\Program Files');
     const userDocs      = path.startsWith('C:\\Users');
-    const ring0Binaries = ['bootmgr.obx', 'obslogon.obx', 'smss.obx', 'csrss.obx', 'lsass.obx', 'services.obx', 'svchost.obx', 'dwm.obx', 'explorer.obx', 'wininit.obx', 'searchhost.obx'];
+    const ring0Binaries = ['bootmgr.obx', 'obslogon.obx', 'smss.obx', 'csrss.obx', 'lsass.obx', 'services.obx', 'svchost.obx', 'dwm.obx', 'explorer.obx', 'wininit.obx', 'SearchHost.obx', 'RuntimeBroker.obx', 'spoolsv.obx', 'ctfmon.obx', 'conhost.obx'];
 
     // Run on main thread (with full kernel/DOM access) for:
     //  • ring-0 system binaries (bootmgr, lsass…)
     //  • SDK examples & user scripts (need OS.User32 / OS.GDI32 / kernel.emit)
     //  • anything in Program Files or user Documents
     const isSystemProcess =
-      (systemFolder && ring0Binaries.some(bin => path.endsWith(bin))) ||
+      (systemFolder && ring0Binaries.some(bin => path.toLowerCase().endsWith(bin.toLowerCase()))) ||
       sdkFolder || progFiles || userDocs;
 
     if (isSystemProcess) {
@@ -1379,12 +1620,16 @@ class Kernel {
          // bootmgr gets no SDK; SDK/user apps get SDK + UI DLLs pre-loaded
          let codeToRun = isBootMgr ? node.content : sdkCode + '\n' + node.content;
 
-         // For SDK/user apps, auto-load user32.dll and gdi32.dll so OS.User32 / OS.GDI32 are available
+         // For SDK/user apps, auto-load ntdll.dll, user32.dll and gdi32.dll so
+         // OS.NTDLL / OS.User32 / OS.GDI32 are available.
          if (isSdkApp) {
-           const user32 = this.fsGetNode('C:\\ObsidianOS\\System32\\user32.dll');
-           const gdi32  = this.fsGetNode('C:\\ObsidianOS\\System32\\gdi32.dll');
-           const prelude = [user32?.content, gdi32?.content].filter(Boolean).join('\n');
+           const ntdll  = this.fsGetNode(SYSTEM32_DIR + 'ntdll.dll');
+           const user32 = this.fsGetNode(SYSTEM32_DIR + 'user32.dll');
+           const gdi32  = this.fsGetNode(SYSTEM32_DIR + 'gdi32.dll');
+           const prelude = [ntdll?.content, user32?.content, gdi32?.content].filter(Boolean).join('\n');
            codeToRun = sdkCode + '\n' + prelude + '\n' + node.content;
+           ['ntdll.dll', 'user32.dll', 'gdi32.dll'].forEach(n =>
+             loadedLibraries.add((SYSTEM32_DIR + n).toLowerCase()));
          }
 
          // Wrap in async IIFE so top-level await works inside the binary
@@ -1471,6 +1716,9 @@ class Kernel {
       const workerBlob = new Blob([`
         "use strict";
         let OS = {};
+        const __dllDeps = ${JSON.stringify(DLL_DEPENDENCIES)};
+        const __sys32 = ${JSON.stringify(SYSTEM32_DIR)};
+        const __loadedLibs = new Set();
         let __callHandlers = new Map();
         function syscall(name, ...args) {
            return new Promise((resolve) => {
@@ -1494,9 +1742,19 @@ class Kernel {
                  listFiles: (p) => syscall('listFiles', p),
                  wait: (m) => new Promise(r => setTimeout(r, m)),
                  loadLibrary: async (p) => {
-                    const content = await syscall('readFile', p);
+                    const full = String(p).includes('\\\\') ? p : __sys32 + p;
+                    const key = String(full).toLowerCase();
+                    if (__loadedLibs.has(key)) return true;
+                    const name = String(full).split('\\\\').pop().toLowerCase();
+                    const deps = __dllDeps[name] || [];
+                    for (const dep of deps) {
+                       const ok = await OS.loadLibrary(dep);
+                       if (!ok) return false;
+                    }
+                    const content = await syscall('readFile', full);
                     if (!content) return false;
-                    new Function('OS', 'kernel', content)(OS, { emit: (name, data) => self.postMessage({ type: 'EMIT', name, data }) });
+                    new Function('OS', 'kernel', '"use strict";\\n' + content)(OS, { emit: (name, data) => self.postMessage({ type: 'EMIT', name, data }) });
+                    __loadedLibs.add(key);
                     return true;
                  }
               };
@@ -1570,6 +1828,19 @@ class Kernel {
           }).catch((err: any) => {
             vm.dispose();
             this.log('ERROR', 'OVM', `spawn error in '${path}': ${err.message}`);
+            this.terminateProcess(pid);
+            resolve();
+          });
+          return;
+        }
+
+        // Binário procedural (.obx ring-0/worker) — delega ao motor principal.
+        if (path.endsWith('.obx') && !source.trimStart().startsWith('system::')) {
+          kernel.executeBinary(pid, path, args).then(() => {
+            this.terminateProcess(pid);
+            resolve();
+          }).catch((err: any) => {
+            this.log('ERROR', 'ExecutionEngine', `spawn error in '${path}': ${err.message}`);
             this.terminateProcess(pid);
             resolve();
           });
@@ -2150,6 +2421,9 @@ class Kernel {
   fsRepairSystemFiles() {
     let repaired = false;
     for (const [key, defaultNode] of Object.entries(defaultNodes)) {
+      // Registry hives are mutable state (like PMEM images), not immutable
+      // defaults: repairing system files must never wipe user registry data.
+      if (isRegistryHivePath(key)) continue;
       const currentNode = this._filesystem.get(key);
       if (!currentNode || (defaultNode.attributes.isSystem && defaultNode.content !== currentNode.content)) {
         this._filesystem.set(key, { ...defaultNode });
@@ -2190,9 +2464,14 @@ class Kernel {
 
   // ========== Registry Management ==========
 
-  private _persistRegistry() {
+  private _persistRegistry(hiveName?: RegistryHiveName) {
     if (typeof window === 'undefined') return;
-    localStorage.setItem('obsidianos-registry-v2', JSON.stringify(this._registry));
+    const hives = hiveName
+      ? REGISTRY_HIVES.filter(h => h.name === hiveName)
+      : REGISTRY_HIVES;
+    for (const hive of hives) {
+      this._writeHiveFile(hive, serializeHive(hive.name, this._registry));
+    }
     this.emit('registry:snapshot', this._registry);
   }
 
@@ -2215,7 +2494,15 @@ class Kernel {
     }
     
     this._registry[keyPath][valueName] = { type, value };
-    this._persistRegistry();
+    const hiveName = hiveNameForKeyPath(keyPath);
+    if (hiveName) {
+      this._persistRegistry(hiveName);
+    } else {
+      this.emit('registry:snapshot', this._registry);
+    }
+    if (this._isRuntimeSettingsKey(keyPath)) {
+      this._applyRuntimeSettingsFromRegistry();
+    }
   }
 
   regDeleteValue(path: string) {
@@ -2226,7 +2513,15 @@ class Kernel {
     
     if (this._registry[keyPath] && this._registry[keyPath][valueName]) {
       delete this._registry[keyPath][valueName];
-      this._persistRegistry();
+      const hiveName = hiveNameForKeyPath(keyPath);
+      if (hiveName) {
+        this._persistRegistry(hiveName);
+      } else {
+        this.emit('registry:snapshot', this._registry);
+      }
+      if (this._isRuntimeSettingsKey(keyPath)) {
+        this._applyRuntimeSettingsFromRegistry();
+      }
     }
   }
 
@@ -2240,6 +2535,85 @@ class Kernel {
 
   regGetSnapshot(): Record<string, Record<string, RegistryEntry>> {
     return this._registry; // Pass by ref is fine for React read-only state here or clone
+  }
+
+  /** Associacao de arquivo a partir de HKEY_CLASSES_ROOT\<ext> (hive SOFTWARE). */
+  resolveFileAssociation(extOrName: string): FileAssociation | null {
+    return resolveFileAssociationInRegistry(this._registry, extOrName);
+  }
+
+  // ── Environment (hive SYSTEM: Session Manager\Environment) ──────────────
+
+  private _findEnvEntry(name: string): RegistryEntry | undefined {
+    const values = this._registry[ENV_REGISTRY_KEY];
+    if (!values) return undefined;
+    if (values[name]) return values[name];
+    const upper = name.toUpperCase();
+    for (const [k, entry] of Object.entries(values)) {
+      if (k.toUpperCase() === upper) return entry;
+    }
+    return undefined;
+  }
+
+  private _expandEnvString(raw: string, depth = 0): string {
+    if (depth >= 8) return raw;
+    return raw.replace(/%([^%]+)%/g, (match, varName: string) => {
+      const resolved = this._resolveEnvName(varName, depth + 1);
+      return resolved !== undefined ? resolved : match;
+    });
+  }
+
+  private _resolveEnvName(name: string, depth = 0): string | undefined {
+    const upper = name.toUpperCase();
+    // Variaveis de sessao (nao moram na hive)
+    if (upper === 'USER' || upper === 'USERNAME') {
+      return this._system.getCurrentUser().username;
+    }
+    const entry = this._findEnvEntry(name);
+    if (!entry) return undefined;
+    const raw = Array.isArray(entry.value) ? entry.value.join(';') : String(entry.value);
+    return entry.type === 'REG_EXPAND_SZ' ? this._expandEnvString(raw, depth) : raw;
+  }
+
+  /** OS.getEnv — le a variavel do registro (Environment) e da sessao atual. */
+  getEnvironmentVariable(name: string): string | undefined {
+    const key = String(name || '');
+    if (!key) return undefined;
+    const upper = key.toUpperCase();
+    if (upper === 'USER' || upper === 'USERNAME') {
+      return this._system.getCurrentUser().username;
+    }
+    return this._resolveEnvName(key);
+  }
+
+  /**
+   * OS.setEnv — grava REG_SZ na hive SYSTEM (write-through).
+   * value === null remove a variavel (equivale a SetEnvironmentVariable(name, NULL)).
+   */
+  setEnvironmentVariable(name: string, value: string | null): boolean {
+    const key = String(name || '').trim();
+    if (!key) return false;
+    const fullPath = `${ENV_REGISTRY_KEY}\\${key}`;
+    if (value === null || value === undefined) {
+      this.regDeleteValue(fullPath);
+      return true;
+    }
+    this.regSetValue(fullPath, 'REG_SZ', String(value));
+    return true;
+  }
+
+  /** Lista todas as variaveis de ambiente resolvidas (nome -> valor). */
+  getEnvironmentStrings(): Record<string, string> {
+    const out: Record<string, string> = {};
+    const values = this._registry[ENV_REGISTRY_KEY] || {};
+    for (const name of Object.keys(values)) {
+      const resolved = this._resolveEnvName(name);
+      if (resolved !== undefined) out[name] = resolved;
+    }
+    const user = this._system.getCurrentUser().username;
+    out.USER = user;
+    out.USERNAME = user;
+    return out;
   }
 
   // ========== Window Management ==========

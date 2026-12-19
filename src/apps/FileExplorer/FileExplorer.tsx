@@ -9,18 +9,48 @@ import { useProcessManager } from '../../stores/processManager';
 import { useContextMenuStore } from '../../stores/contextMenuStore';
 import { useAppRegistry } from '../../core/appRegistry';
 import { useRubberBand } from '../../hooks/useRubberBand';
+import { useRegistry } from '../../stores/registry';
 import kernel from '../../core/kernel';
 import './FileExplorer.css';
+
+const EXPLORER_REG_KEY = 'HKEY_CURRENT_USER\\Software\\ObsidianOS\\Explorer';
+type ExplorerView = 'list' | 'grid' | 'details';
 
 export default function FileExplorerApp({ windowId }: { windowId: string }) {
   const { currentUser } = useSystem();
   const userHome = `C:\\Users\\${currentUser.username}`;
+  const explorerReg = useRegistry(s => s.hives[EXPLORER_REG_KEY]);
   const [currentPath, setCurrentPath] = useState(userHome);
   const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
-  const [viewMode, setViewMode] = useState<'list' | 'grid' | 'details'>('details');
   const [pathInput, setPathInput] = useState(currentPath);
   const [isEditingPath, setIsEditingPath] = useState(false);
   const itemRefs = useRef<Map<string, HTMLElement>>(new Map());
+
+  // Explorer behavior driven by the registry (HKCU\Software\ObsidianOS\Explorer).
+  const showHiddenFiles = (() => {
+    const v = explorerReg?.ShowHiddenFiles?.value;
+    return v === 1 || v === '1' || v === true;
+  })();
+  const showFileExtensions = (() => {
+    const v = explorerReg?.ShowFileExtensions?.value;
+    return !(v === 0 || v === '0' || v === false);
+  })();
+  const defaultViewRaw = String(explorerReg?.DefaultView?.value ?? 'details');
+  const viewMode: ExplorerView =
+    defaultViewRaw === 'list' || defaultViewRaw === 'grid' || defaultViewRaw === 'details'
+      ? defaultViewRaw
+      : 'details';
+  const setViewMode = useCallback((mode: ExplorerView) => {
+    useRegistry.getState().setValue(`${EXPLORER_REG_KEY}\\DefaultView`, 'REG_SZ', mode);
+  }, []);
+
+  const displayName = useCallback((node: any) => {
+    if (node.type === 'directory' || showFileExtensions || !node.extension) return node.name;
+    const suffix = `.${node.extension}`;
+    return node.name.toLowerCase().endsWith(suffix.toLowerCase())
+      ? node.name.slice(0, -suffix.length)
+      : node.name;
+  }, [showFileExtensions]);
 
   const { getNode, getChildren, deleteNode } = useFileSystem();
   const { updateWindowTitle } = useWindowManager();
@@ -42,9 +72,12 @@ export default function FileExplorerApp({ windowId }: { windowId: string }) {
     getItemRects,
   });
 
-  const children = getChildren(currentPath);
-  const dirs = children.filter(c => c.type === 'directory').sort((a, b) => a.name.localeCompare(b.name));
-  const files = children.filter(c => c.type === 'file').sort((a, b) => a.name.localeCompare(b.name));
+  const childrenRaw = getChildren(currentPath);
+  const visibleChildren = showHiddenFiles
+    ? childrenRaw
+    : childrenRaw.filter((c: any) => !c.attributes?.isHidden);
+  const dirs = visibleChildren.filter(c => c.type === 'directory').sort((a, b) => a.name.localeCompare(b.name));
+  const files = visibleChildren.filter(c => c.type === 'file').sort((a, b) => a.name.localeCompare(b.name));
   const sortedChildren = [...dirs, ...files];
 
   const navigateTo = useCallback((path: string) => {
@@ -124,9 +157,9 @@ export default function FileExplorerApp({ windowId }: { windowId: string }) {
            return;
         }
       } else {
-        targetAppId = (ext === 'txt' || ext === 'ini' || ext === 'js' || ext === 'json') ? 'notepad' : 
-                      (ext === 'html' || ext === 'htm') ? 'browser' :
-                      (ext === 'webm' || ext === 'mp4') ? 'media-player' : '';
+        // Associacao via registro (HKEY_CLASSES_ROOT\<ext>\DefaultApp, hive SOFTWARE)
+        const assoc = kernel.resolveFileAssociation(ext || node.name);
+        targetAppId = assoc?.appId || '';
       }
 
       if (!targetAppId) {
@@ -242,6 +275,7 @@ export default function FileExplorerApp({ windowId }: { windowId: string }) {
     openContextMenu(e.clientX, e.clientY, [
       { id: 'view', label: 'Exibir', children: [
         { id: 'details', label: 'Detalhes', onClick: () => setViewMode('details') },
+        { id: 'list', label: 'Lista', onClick: () => setViewMode('list') },
         { id: 'grid', label: 'Ícones grandes', onClick: () => setViewMode('grid') },
       ]},
       { id: 'sort', label: 'Classificar por', children: [
@@ -384,7 +418,7 @@ export default function FileExplorerApp({ windowId }: { windowId: string }) {
                   >
                     <td>
                       <span className="file-item-icon">{getFileIcon(node)}</span>
-                      {node.name}
+                      {displayName(node)}
                     </td>
                     <td>{new Date(node.modifiedAt).toLocaleString('pt-BR')}</td>
                     <td>{node.type === 'directory' ? 'Pasta de arquivos' : `Arquivo ${node.extension?.toUpperCase()}`}</td>
@@ -393,6 +427,27 @@ export default function FileExplorerApp({ windowId }: { windowId: string }) {
                 ))}
               </tbody>
             </table>
+          ) : viewMode === 'list' ? (
+            <div className="explorer-list">
+              {sortedChildren.map(node => (
+                <div
+                  key={node.path}
+                  ref={el => { if (el) itemRefs.current.set(node.path, el); else itemRefs.current.delete(node.path); }}
+                  className={`explorer-list-item ${selectedItems.has(node.path) ? 'selected' : ''}`}
+                  draggable
+                  onDragStart={(e) => handleDragStart(e, node)}
+                  onClick={() => setSelectedItems(new Set([node.path]))}
+                  onDoubleClick={() => handleDoubleClick(node)}
+                  onContextMenu={(e) => handleItemContextMenu(e, node)}
+                >
+                  <span className="file-item-icon">{getFileIcon(node)}</span>
+                  <span className="explorer-list-name">{displayName(node)}</span>
+                  <span className="explorer-list-meta">
+                    {node.type === 'directory' ? 'Pasta' : `${node.extension?.toUpperCase() || ''} · ${node.size} B`}
+                  </span>
+                </div>
+              ))}
+            </div>
           ) : (
             <div className="explorer-grid">
               {sortedChildren.map(node => (
@@ -407,7 +462,7 @@ export default function FileExplorerApp({ windowId }: { windowId: string }) {
                   onContextMenu={(e) => handleItemContextMenu(e, node)}
                 >
                   <span className="grid-item-icon">{getFileIcon(node)}</span>
-                  <span className="grid-item-name">{node.name}</span>
+                  <span className="grid-item-name">{displayName(node)}</span>
                 </div>
               ))}
             </div>
@@ -444,6 +499,11 @@ export default function FileExplorerApp({ windowId }: { windowId: string }) {
             onClick={() => setViewMode('details')}
             title="Detalhes"
           >≡</button>
+          <button
+            className={viewMode === 'list' ? 'active' : ''}
+            onClick={() => setViewMode('list')}
+            title="Lista"
+          >☰</button>
           <button
             className={viewMode === 'grid' ? 'active' : ''}
             onClick={() => setViewMode('grid')}

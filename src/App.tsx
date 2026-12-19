@@ -108,7 +108,7 @@ export default function App() {
   // DEEP REALISM: Watch critical system files & processes
   const gdi32 = useFileSystem(s => !!s.nodes['C:\\ObsidianOS\\System32\\gdi32.dll']);
   const user32 = useFileSystem(s => !!s.nodes['C:\\ObsidianOS\\System32\\user32.dll']);
-  const explorerRunning = useProcessManager(s => s.processes.some(p => p.name === 'explorer.obx'));
+  const explorerRunning = useProcessManager(s => s.processes.some(p => p.name === 'explorer.osl' || p.name === 'explorer.obx'));
 
   // GDI32 Failure Corrupts the screen visually
   useEffect(() => {
@@ -161,34 +161,37 @@ export default function App() {
   }, []);
 
   const taskbarPosition = String(useRegistry(s => s.hives['HKEY_CURRENT_USER\\Software\\ObsidianOS\\Taskbar']?.Position?.value || 'bottom'));
+  const taskbarSizeRaw = String(useRegistry(s => s.hives['HKEY_CURRENT_USER\\Software\\ObsidianOS\\Taskbar']?.Size?.value || 'medium'));
+  const taskbarSizePx = taskbarSizeRaw === 'small' ? 36 : taskbarSizeRaw === 'large' ? 64 : 48;
 
   const { moveWindow, resizeWindow } = useWindowManager();
 
   // Start Shell Components as Windows (DEEP REALISM: Taskbar as a Window)
   useEffect(() => {
     if (bootPhase === 'desktop' && explorerRunning) {
-      const proc = processes.find(p => p.name === 'explorer.obx');
+      const proc = processes.find(p => p.name === 'explorer.osl' || p.name === 'explorer.obx');
       if (proc) {
-        let tbX = 0, tbY = 0, tbW = windowSize.w, tbH = 48;
-        let dtX = 0, dtY = 0, dtW = windowSize.w, dtH = windowSize.h - 48;
+        const bar = taskbarSizePx;
+        let tbX = 0, tbY = 0, tbW = windowSize.w, tbH = bar;
+        let dtX = 0, dtY = 0, dtW = windowSize.w, dtH = windowSize.h - bar;
 
         switch (taskbarPosition) {
           case 'top':
-            tbX = 0; tbY = 0; tbW = windowSize.w; tbH = 48;
-            dtX = 0; dtY = 48; dtW = windowSize.w; dtH = windowSize.h - 48;
+            tbX = 0; tbY = 0; tbW = windowSize.w; tbH = bar;
+            dtX = 0; dtY = bar; dtW = windowSize.w; dtH = windowSize.h - bar;
             break;
           case 'left':
-            tbX = 0; tbY = 0; tbW = 48; tbH = windowSize.h;
-            dtX = 48; dtY = 0; dtW = windowSize.w - 48; dtH = windowSize.h;
+            tbX = 0; tbY = 0; tbW = bar; tbH = windowSize.h;
+            dtX = bar; dtY = 0; dtW = windowSize.w - bar; dtH = windowSize.h;
             break;
           case 'right':
-            tbX = windowSize.w - 48; tbY = 0; tbW = 48; tbH = windowSize.h;
-            dtX = 0; dtY = 0; dtW = windowSize.w - 48; dtH = windowSize.h;
+            tbX = windowSize.w - bar; tbY = 0; tbW = bar; tbH = windowSize.h;
+            dtX = 0; dtY = 0; dtW = windowSize.w - bar; dtH = windowSize.h;
             break;
           case 'bottom':
           default:
-            tbX = 0; tbY = windowSize.h - 48; tbW = windowSize.w; tbH = 48;
-            dtX = 0; dtY = 0; dtW = windowSize.w; dtH = windowSize.h - 48;
+            tbX = 0; tbY = windowSize.h - bar; tbW = windowSize.w; tbH = bar;
+            dtX = 0; dtY = 0; dtW = windowSize.w; dtH = windowSize.h - bar;
             break;
         }
 
@@ -215,7 +218,7 @@ export default function App() {
         }
       }
     }
-  }, [bootPhase, explorerRunning, processes, openWindow, moveWindow, resizeWindow, windowSize, taskbarPosition]);
+  }, [bootPhase, explorerRunning, processes, openWindow, moveWindow, resizeWindow, windowSize, taskbarPosition, taskbarSizePx]);
 
   const { isOpen, x, y, items, closeContextMenu } = useContextMenuStore();
 

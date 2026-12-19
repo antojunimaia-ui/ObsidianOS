@@ -51,8 +51,8 @@ class CloudSync {
     const apiUrl = this.getApiUrl();
 
     try {
-      const themePath = 'HKEY_CURRENT_USER\\Software\\ObsidianOS\\Theme';
-      const desktopPath = 'HKEY_CURRENT_USER\\Control Panel\\Desktop';
+      const themePath = 'HKEY_CURRENT_USER\\Software\\ObsidianOS\\Themes';
+      const desktopPath = 'HKEY_CURRENT_USER\\Software\\ObsidianOS\\Desktop';
 
       const syncPayload = {
         username: currentUser.username,

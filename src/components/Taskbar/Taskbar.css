@@ -253,3 +253,113 @@
 .show-desktop-btn:hover {
   background: var(--accent);
 }
+
+/* Auto-hide (recolhe ate uma faixa fina; revela no hover) */
+.taskbar {
+  transition: transform 0.2s ease;
+}
+.taskbar.autohide { transform: translateY(calc(100% - 4px)); }
+.taskbar.autohide:hover { transform: translateY(0); }
+.taskbar.autohide.position-top { transform: translateY(calc(-100% + 4px)); }
+.taskbar.autohide.position-top:hover { transform: translateY(0); }
+.taskbar.autohide.position-left { transform: translateX(calc(-100% + 4px)); }
+.taskbar.autohide.position-left:hover { transform: translateX(0); }
+.taskbar.autohide.position-right { transform: translateX(calc(100% - 4px)); }
+.taskbar.autohide.position-right:hover { transform: translateX(0); }
+
+/* Taskbar size */
+.taskbar.size-small .taskbar-btn,
+.taskbar.size-small .taskbar-app-btn { width: 32px; height: 30px; }
+.taskbar.size-small .taskbar-app-icon { font-size: 15px; }
+.taskbar.size-medium .taskbar-btn,
+.taskbar.size-medium .taskbar-app-btn { width: 40px; height: 40px; }
+.taskbar.size-large .taskbar-btn,
+.taskbar.size-large .taskbar-app-btn { width: 48px; height: 52px; }
+.taskbar.size-large .taskbar-app-icon { font-size: 22px; }
+
+/* Task View overlay */
+.taskview-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9000;
+  background: rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.taskview-panel {
+  width: min(720px, 86vw);
+  max-height: 70vh;
+  overflow: auto;
+  background: var(--bg-secondary, #1e1e2e);
+  color: var(--text-primary, #e4e4e7);
+  border: 1px solid var(--border-subtle, rgba(255,255,255,0.12));
+  border-radius: 10px;
+  padding: 16px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+}
+.taskview-header, .widgets-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+.taskview-close, .widgets-close {
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  font-size: 14px;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+.taskview-close:hover, .widgets-close:hover { background: var(--bg-hover, rgba(255,255,255,0.08)); }
+.taskview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+}
+.taskview-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle, rgba(255,255,255,0.1));
+  background: var(--bg-tertiary, rgba(255,255,255,0.04));
+  color: inherit;
+  cursor: pointer;
+}
+.taskview-card:hover { border-color: var(--accent, #6366f1); background: var(--bg-hover, rgba(255,255,255,0.08)); }
+.taskview-card-icon { font-size: 28px; }
+.taskview-card-title { font-size: 12px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.taskview-empty { font-size: 13px; color: var(--text-tertiary, #9ca3af); text-align: center; padding: 24px; }
+
+/* Widgets panel */
+.widgets-panel {
+  position: fixed;
+  right: 12px;
+  bottom: 60px;
+  z-index: 9000;
+  width: 240px;
+  background: var(--bg-secondary, #1e1e2e);
+  color: var(--text-primary, #e4e4e7);
+  border: 1px solid var(--border-subtle, rgba(255,255,255,0.12));
+  border-radius: 10px;
+  padding: 14px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+  font-size: 13px;
+}
+.widgets-clock { text-align: center; margin-bottom: 12px; }
+.widgets-time { font-size: 32px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.widgets-date { font-size: 12px; color: var(--text-secondary, #a1a1aa); text-transform: capitalize; }
+.widgets-stat {
+  display: flex;
+  justify-content: space-between;
+  padding: 6px 0;
+  border-top: 1px solid var(--border-subtle, rgba(255,255,255,0.08));
+  font-size: 12px;
+}

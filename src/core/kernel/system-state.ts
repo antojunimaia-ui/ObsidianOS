@@ -138,7 +138,9 @@ export class SystemState {
 
   getUserProfiles(): UserProfile[] {
     this.loadUserProfiles();
-    return this.userProfiles;
+    // Perfis antigos/criados sem senha não têm o campo `password`; normaliza
+    // para string vazia (senha em branco) antes de expor a binários como lsass.
+    return this.userProfiles.map((p) => ({ ...p, password: p.password ?? '' }));
   }
 
   updateUserProfile(profile: UserProfile): void {
@@ -163,11 +165,12 @@ export class SystemState {
    */
   validateCredentials(username: string, password: string): boolean {
     if (username.toLowerCase() === this.user.username.toLowerCase()) {
-      if (this.user.password === '' || password === this.user.password) return true;
+      const stored = this.user.password ?? '';
+      if (stored === '' || password === stored) return true;
     }
     this.loadUserProfiles();
     return this.userProfiles.some(
-      (p) => p.username.toLowerCase() === username.toLowerCase() && p.password === password,
+      (p) => p.username.toLowerCase() === username.toLowerCase() && (p.password ?? '') === password,
     );
   }
 

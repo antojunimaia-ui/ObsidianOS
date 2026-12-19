@@ -47,7 +47,7 @@ OS.listFiles(path)          list directory → string[]
 OS.wait(ms)                 async sleep
 OS.terminate(exitCode)      exit process
 OS.getResources()           { totalMemory, usedMemory, cpuCores, cpuUsage, uptime, networkUp }
-OS.getEnv(key)              OS | USER
+OS.getEnv(key)              variavel de ambiente (hive SYSTEM / Session Manager / Environment) | USER da sessao
 OS.getTimestamp()           Date.now()
 OS.ping()                   { status, latency }
 OS.loadLibrary(dllPath)     load a .dll module → bool

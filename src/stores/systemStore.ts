@@ -82,6 +82,20 @@ export const useSystem = create<SystemState>((set) => {
     set({ bootPhase: uiPhase.toLowerCase() });
   });
 
+  // Notificacoes geradas por artefatos do OS (ex.: services.obx via OS.notify)
+  kernel.on('system:notification', (n: { title?: string; message?: string; type?: string }) => {
+    set(s => ({
+      notifications: [{
+        id: Math.random().toString(36).substr(2, 9),
+        title: n.title || 'ObsidianOS',
+        message: n.message || '',
+        type: (n.type as 'info' | 'warning' | 'error' | 'success') || 'info',
+        timestamp: Date.now(),
+        read: false,
+      }, ...s.notifications],
+    }));
+  });
+
   return {
     bootPhase: 'off',
     isBooting: false,

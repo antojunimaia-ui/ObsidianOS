@@ -3,6 +3,7 @@
 // ============================================
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { useSystem } from '../../stores/systemStore';
+import { useRegistry } from '../../stores/registry';
 import { useWindowManager } from '../../stores/windowManager';
 import { useProcessManager } from '../../stores/processManager';
 import { useContextMenuStore } from '../../stores/contextMenuStore';
@@ -10,6 +11,8 @@ import { useAppRegistry } from '../../core/appRegistry';
 import { useRubberBand } from '../../hooks/useRubberBand';
 import defaultWallpaper from '../../assets/wallpapers/default.png';
 import './Desktop.css';
+
+const DESKTOP_REG_KEY = 'HKEY_CURRENT_USER\\Software\\ObsidianOS\\Desktop';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -23,19 +26,23 @@ interface DesktopIconData {
   y: number;
 }
 
-// ── Grid snap helper ──────────────────────────────────────────────────────────
-const GRID = 88; // px — icon cell size
-function snapToGrid(v: number) { return Math.round(v / GRID) * GRID; }
+// ── Grid snap helper ─────────────────────────────────────────────────────────
+// Cell size derives from Desktop\IconSize in the registry (default 48 -> 88px).
+function iconCellSize(iconSize: number): number {
+  return Math.max(64, Math.round(iconSize + 40));
+}
+function snapToGrid(v: number, cell: number) { return Math.round(v / cell) * cell; }
 
 /** Returns the nearest free grid cell, spiraling outward from (x, y) */
 function findFreeCell(
   x: number, y: number,
   occupied: { x: number; y: number }[],
   desktopW: number,
-  desktopH: number
+  desktopH: number,
+  cell: number
 ): { x: number; y: number } {
-  const snappedX = snapToGrid(x);
-  const snappedY = snapToGrid(y);
+  const snappedX = snapToGrid(x, cell);
+  const snappedY = snapToGrid(y, cell);
 
   const isOccupied = (cx: number, cy: number) =>
     occupied.some(o => o.x === cx && o.y === cy);
@@ -47,9 +54,9 @@ function findFreeCell(
     for (let dx = -r; dx <= r; dx++) {
       for (let dy = -r; dy <= r; dy++) {
         if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue; // only shell
-        const cx = snappedX + dx * GRID;
-        const cy = snappedY + dy * GRID;
-        if (cx < 0 || cy < 0 || cx + GRID > desktopW || cy + GRID > desktopH) continue;
+        const cx = snappedX + dx * cell;
+        const cy = snappedY + dy * cell;
+        if (cx < 0 || cy < 0 || cx + cell > desktopW || cy + cell > desktopH) continue;
         if (!isOccupied(cx, cy)) return { x: cx, y: cy };
       }
     }
@@ -57,8 +64,8 @@ function findFreeCell(
   return { x: snappedX, y: snappedY }; // fallback
 }
 
-// ── Default icon layout (column-first, 88px grid) ────────────────────────────
-function buildDefaultIcons(): DesktopIconData[] {
+// ── Default icon layout (column-first, cell-sized grid) ──────────────────────
+function buildDefaultIcons(cell: number = 88): DesktopIconData[] {
   const raw = [
     { id: 'recycle',       name: 'Lixeira',                  icon: '🗑️',  appId: '' },
     { id: 'explorer',      name: 'Explorador de Arquivos',   icon: '📁',  appId: 'file-explorer' },
@@ -74,7 +81,7 @@ function buildDefaultIcons(): DesktopIconData[] {
   return raw.map((icon, i) => ({
     ...icon,
     x: 12,
-    y: 12 + i * GRID,
+    y: 12 + i * cell,
   }));
 }
 
@@ -96,27 +103,43 @@ function saveIcons(icons: DesktopIconData[]) {
 
 export default function Desktop() {
   const { closeStartMenu, theme } = useSystem();
+  const desktopReg = useRegistry(s => s.hives[DESKTOP_REG_KEY]);
   const openWindow = useWindowManager(s => s.openWindow);
   const createProcess = useProcessManager(s => s.createProcess);
   const { openContextMenu } = useContextMenuStore();
 
-  const [icons, setIcons] = useState<DesktopIconData[]>(() => {
-    const loaded = loadIcons();
-    // Resolve any overlaps in saved data (e.g. from old format)
-    const resolved: DesktopIconData[] = [];
-    const occupied: { x: number; y: number }[] = [];
-    for (const ic of loaded) {
-      const { x, y } = findFreeCell(ic.x, ic.y, occupied, 1400, 900);
-      resolved.push({ ...ic, x, y });
-      occupied.push({ x, y });
-    }
-    return resolved;
-  });
+  // Personalization driven by the registry (HKCU\Software\ObsidianOS\Desktop).
+  const parsedIconSize = Number(desktopReg?.IconSize?.value ?? 48);
+  const iconSize = Number.isFinite(parsedIconSize) ? Math.min(128, Math.max(24, parsedIconSize)) : 48;
+  const cellSize = iconCellSize(iconSize);
+  const showDesktopIconsRaw = desktopReg?.ShowDesktopIcons?.value;
+  const showDesktopIcons = !(showDesktopIconsRaw === 0 || showDesktopIconsRaw === '0' || showDesktopIconsRaw === false);
+  const wallpaperStyle = Number(desktopReg?.WallpaperStyle?.value ?? 2);
+
+  const [icons, setIcons] = useState<DesktopIconData[]>(() => loadIcons());
   const [selectedIcons, setSelectedIcons] = useState<Set<string>>(new Set());
   const [dragOver, setDragOver] = useState(false);
 
   const iconRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const desktopRef = useRef<HTMLDivElement>(null);
+
+  // Re-resolve positions whenever the registry icon size changes the grid cell.
+  useEffect(() => {
+    const desktop = desktopRef.current;
+    const dw = desktop?.clientWidth || 1400;
+    const dh = desktop?.clientHeight || 900;
+    setIcons(prev => {
+      const occupied: { x: number; y: number }[] = [];
+      let changed = false;
+      const next = prev.map(ic => {
+        const { x, y } = findFreeCell(ic.x, ic.y, occupied, dw, dh, cellSize);
+        occupied.push({ x, y });
+        if (x !== ic.x || y !== ic.y) changed = true;
+        return { ...ic, x, y };
+      });
+      return changed ? next : prev;
+    });
+  }, [cellSize]);
 
   // Persist whenever icons change
   useEffect(() => { saveIcons(icons); }, [icons]);
@@ -178,10 +201,10 @@ export default function Desktop() {
     const desktop = desktopRef.current;
     if (!desktop) return;
     const rect = desktop.getBoundingClientRect();
-    const x = Math.max(0, Math.min(rect.width  - GRID, e.clientX - rect.left - dragOffset.current.x));
-    const y = Math.max(0, Math.min(rect.height - GRID, e.clientY - rect.top  - dragOffset.current.y));
+    const x = Math.max(0, Math.min(rect.width  - cellSize, e.clientX - rect.left - dragOffset.current.x));
+    const y = Math.max(0, Math.min(rect.height - cellSize, e.clientY - rect.top  - dragOffset.current.y));
     setIcons(prev => prev.map(ic => ic.id === id ? { ...ic, x, y } : ic));
-  }, []);
+  }, [cellSize]);
 
   const handleIconDragEnd = useCallback((_e: React.DragEvent, id: string) => {
     const desktop = desktopRef.current;
@@ -192,12 +215,12 @@ export default function Desktop() {
       const others = prev.filter(ic => ic.id !== id).map(ic => ({ x: ic.x, y: ic.y }));
       return prev.map(ic => {
         if (ic.id !== id) return ic;
-        const { x, y } = findFreeCell(ic.x, ic.y, others, dw, dh);
+        const { x, y } = findFreeCell(ic.x, ic.y, others, dw, dh, cellSize);
         return { ...ic, x, y };
       });
     });
     dragIconId.current = null;
-  }, []);
+  }, [cellSize]);
 
   // ── Double click — no drag state needed, DnD doesn't interfere ───────────
   const handleIconDoubleClick = useCallback((_e: React.MouseEvent, appId: string) => {
@@ -229,8 +252,8 @@ export default function Desktop() {
     const desktop = desktopRef.current;
     if (!desktop) return;
     const rect = desktop.getBoundingClientRect();
-    const dropX = snapToGrid(e.clientX - rect.left);
-    const dropY = snapToGrid(e.clientY - rect.top);
+    const dropX = snapToGrid(e.clientX - rect.left, cellSize);
+    const dropY = snapToGrid(e.clientY - rect.top, cellSize);
 
     // Internal icon reposition — handled by onDrag/onDragEnd, nothing to do here
     if (e.dataTransfer.getData('application/obsidianos-icon')) return;
@@ -249,11 +272,11 @@ export default function Desktop() {
       const dw = desktop?.getBoundingClientRect().width  ?? 1200;
       const dh = desktop?.getBoundingClientRect().height ?? 800;
       const occupied = icons.map(ic => ({ x: ic.x, y: ic.y }));
-      const { x, y } = findFreeCell(dropX, dropY, occupied, dw, dh);
+      const { x, y } = findFreeCell(dropX, dropY, occupied, dw, dh, cellSize);
 
       setIcons(prev => [...prev, { id, name: data.name, icon: data.icon || '📄', appId: data.appId || '', x, y }]);
     } catch { /* not our format */ }
-  }, [icons]);
+  }, [icons, cellSize]);
 
   // ── Context menu ──────────────────────────────────────────────────────────
   const handleContextMenu = useCallback((e: React.MouseEvent) => {
@@ -261,13 +284,17 @@ export default function Desktop() {
     closeStartMenu();
     openContextMenu(e.clientX, e.clientY, [
       { id: 'view', label: 'Exibir', children: [
-        { id: 'large', label: 'Ícones grandes', onClick: () => {} },
-        { id: 'medium', label: 'Ícones médios', onClick: () => {} },
+        { id: 'large', label: 'Ícones grandes', onClick: () => {
+          useRegistry.getState().setValue(`${DESKTOP_REG_KEY}\\IconSize`, 'REG_DWORD', 80);
+        }},
+        { id: 'medium', label: 'Ícones médios', onClick: () => {
+          useRegistry.getState().setValue(`${DESKTOP_REG_KEY}\\IconSize`, 'REG_DWORD', 48);
+        }},
       ]},
       { id: 'sep1', label: '', separator: true },
       { id: 'refresh', label: 'Atualizar', shortcut: 'F5', onClick: () => window.location.reload() },
       { id: 'reset-icons', label: 'Reorganizar ícones', onClick: () => {
-        const fresh = buildDefaultIcons();
+        const fresh = buildDefaultIcons(cellSize);
         setIcons(fresh);
         saveIcons(fresh);
       }},
@@ -275,7 +302,7 @@ export default function Desktop() {
       { id: 'display', label: 'Configurações de Exibição', onClick: () => handleOpenApp('settings') },
       { id: 'personalize', label: 'Personalizar', onClick: () => handleOpenApp('settings') },
     ]);
-  }, [closeStartMenu, openContextMenu, handleOpenApp]);
+  }, [closeStartMenu, openContextMenu, handleOpenApp, cellSize]);
 
   const handleIconContextMenu = useCallback((e: React.MouseEvent, icon: DesktopIconData) => {
     e.preventDefault();
@@ -290,17 +317,24 @@ export default function Desktop() {
     ]);
   }, [openContextMenu, handleOpenApp]);
 
-  // ── Wallpaper ─────────────────────────────────────────────────────────────
-  const currentWallpaper = (theme.wallpaper && theme.wallpaper !== 'default')
-    ? (theme.wallpaper.startsWith('/') || theme.wallpaper.startsWith('http')
-        ? theme.wallpaper
-        : `/Wallpapers/${theme.wallpaper}`)
+  // ── Wallpaper (registry first; theme falls back to same value) ───────────
+  const regWallpaperRaw = desktopReg?.Wallpaper?.value;
+  const wallpaperName = (typeof regWallpaperRaw === 'string' && regWallpaperRaw) ? regWallpaperRaw : theme.wallpaper;
+  const currentWallpaper = (wallpaperName && wallpaperName !== 'default')
+    ? (wallpaperName.startsWith('/') || wallpaperName.startsWith('http')
+        ? wallpaperName
+        : `/Wallpapers/${wallpaperName}`)
     : defaultWallpaper;
+  const wallpaperCss: React.CSSProperties =
+    wallpaperStyle === 0 ? { backgroundSize: 'auto', backgroundRepeat: 'no-repeat', backgroundPosition: 'center' }
+    : wallpaperStyle === 1 ? { backgroundSize: 'auto', backgroundRepeat: 'repeat', backgroundPosition: 'top left' }
+    : wallpaperStyle === 6 ? { backgroundSize: 'contain', backgroundRepeat: 'no-repeat', backgroundPosition: 'center' }
+    : { backgroundSize: 'cover', backgroundRepeat: 'no-repeat', backgroundPosition: 'center' };
 
   return (
     <div
       className={`desktop ${dragOver ? 'desktop-drag-over' : ''}`}
-      style={{ backgroundImage: `url(${currentWallpaper})` }}
+      style={{ backgroundImage: `url(${currentWallpaper})`, ...wallpaperCss }}
       ref={el => { containerRef.current = el; desktopRef.current = el; }}
       onClick={() => { setSelectedIcons(new Set()); closeStartMenu(); }}
       onMouseDown={handleDesktopMouseDown}
@@ -309,13 +343,13 @@ export default function Desktop() {
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
-      {icons.map(icon => (
+      {showDesktopIcons && icons.map(icon => (
         <div
           key={icon.id}
           ref={el => { if (el) iconRefs.current.set(icon.id, el); else iconRefs.current.delete(icon.id); }}
           data-desktop-icon="true"
           className={`desktop-icon ${selectedIcons.has(icon.id) ? 'selected' : ''} ${dragIconId.current === icon.id ? 'dragging' : ''}`}
-          style={{ position: 'absolute', left: icon.x, top: icon.y }}
+          style={{ position: 'absolute', left: icon.x, top: icon.y, width: cellSize - 12 }}
           draggable
           onDragStart={(e) => handleIconDragStart(e, icon)}
           onDrag={(e) => handleIconDrag(e, icon.id)}
@@ -328,8 +362,8 @@ export default function Desktop() {
           onDoubleClick={(e) => handleIconDoubleClick(e, icon.appId)}
           onContextMenu={(e) => handleIconContextMenu(e, icon)}
         >
-          <div className="desktop-icon-image">{icon.icon}</div>
-          <span className="desktop-icon-label">{icon.name}</span>
+          <div className="desktop-icon-image" style={{ fontSize: iconSize }}>{icon.icon}</div>
+          <span className="desktop-icon-label" style={{ maxWidth: cellSize - 16 }}>{icon.name}</span>
         </div>
       ))}
 

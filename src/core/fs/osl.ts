@@ -39,6 +39,7 @@ while (true) {
     system::log("  sysinfo           - Informacoes do sistema");
     system::log("  tasklist          - Listar processos ativos");
     system::log("  taskkill <pid>    - Encerrar processo");
+    system::log("  sc               - Servicos (query/start/stop)");
     system::log("  paint             - Aplicativo grafico Obsidian Paint (OSL GDI)");
     system::log("  oslc <arq.osl>    - Compilar script OSL para bytecode OVM (.obx)");
     system::log("  memdump [pid]     - Inspecionar memoria PM");
@@ -75,7 +76,38 @@ while (true) {
     let obxPath = "C:\\ObsidianOS\\System32\\" + cmd + ".obx";
     let oslPath = "C:\\ObsidianOS\\System32\\" + cmd + ".osl";
 
-    if (system::fs_exists(obxPath)) {
+    if (cmd == "sc") {
+      if (argStr == "") {
+        system::log("Uso: sc query | sc query <servico> | sc start <servico> | sc stop <servico>");
+      } else {
+        let sp1 = system::str_index(argStr, " ");
+        if (sp1 == -1) {
+          if (argStr == "query") {
+            system::log(system::svc_list());
+          } else {
+            system::log("Subcomando desconhecido: " + argStr);
+          }
+        } else {
+          let sub = system::str_slice(argStr, 0, sp1);
+          let rest = system::str_trim(system::str_slice(argStr, sp1 + 1, system::str_len(argStr)));
+          if (sub == "query") {
+            system::log(system::svc_status(rest));
+          } else if (sub == "start") {
+            let ok = system::svc_start(rest);
+            let msg = "Falha ao enviar comando de inicio para " + rest;
+            if (ok) { msg = "Comando de inicio enviado ao SCM para " + rest; }
+            system::log(msg);
+          } else if (sub == "stop") {
+            let ok = system::svc_stop(rest);
+            let msg = "Falha ao enviar comando de parada para " + rest;
+            if (ok) { msg = "Comando de parada enviado ao SCM para " + rest; }
+            system::log(msg);
+          } else {
+            system::log("Subcomando desconhecido: " + sub);
+          }
+        }
+      }
+    } else if (system::fs_exists(obxPath)) {
       system::spawn(obxPath, argStr);
     } else if (system::fs_exists(oslPath)) {
       system::spawn(oslPath, argStr);
@@ -504,14 +536,12 @@ system::exit(0);
 system::register_critical("SUBSYSTEM_INIT_FAILURE", "Session Manager Subsystem failed. All subsystems collapsing.", "smss.osl", "0x0000006E");
 system::boot_log("smss: Registering as critical process... OK");
 system::boot_log("smss: Spawning csrss.osl (Client Server Runtime)...");
-system::spawn("C:\\\\ObsidianOS\\\\System32\\\\csrss.osl", "");
+system::spawn_async("csrss.osl", "");
 wait(100);
 system::boot_log("smss: Spawning wininit.osl (Start-Up Application)...");
-system::spawn("C:\\\\ObsidianOS\\\\System32\\\\wininit.osl", "");
+system::spawn_async("wininit.osl", "");
 wait(100);
-system::boot_log("smss: Spawning lsass.obx (Security Authority)...");
-system::spawn("C:\\\\ObsidianOS\\\\System32\\\\lsass.obx", "");
-wait(100);
+system::boot_log("smss: lsass.obx e gerenciado pelo SCM (services.obx).");
 system::boot_log("smss: All subsystems spawned. Session manager ready.");
 system::log("[smss] All subsystems spawned. Ready.");
 while (true) { wait(5000); }
@@ -537,37 +567,10 @@ while (true) { wait(5000); }
 system::register_critical("STARTUP_INIT_FAILED", "Windows Start-Up Application failed during initialization.", "wininit.osl", "0x0000005F");
 system::declare_dependency("smss.osl");
 system::boot_log("wininit: Registered as critical, depends on smss.");
-system::boot_log("wininit: Spawning services.osl (Service Control Manager)...");
-system::spawn("C:\\\\ObsidianOS\\\\System32\\\\services.osl", "");
+system::boot_log("wininit: Spawning services.obx (Service Control Manager)...");
+system::spawn_async("services.obx", "");
 wait(100);
-system::boot_log("wininit: services.osl started.");
-while (true) { wait(5000); }
-`
-  ],
-  [
-    'C:\\ObsidianOS\\System32\\services.osl',
-    'services.osl',
-    'C:\\ObsidianOS\\System32',
-    `system::log("[services] Service Control Manager starting...");
-system::register_critical("SERVICE_CONTROLLER_FAILED", "Services and Controller App terminated. No services can run.", "services.osl", "0x000000BE");
-system::declare_dependency("wininit.osl");
-system::boot_log("services: Registered as critical, depends on wininit.");
-system::boot_log("services: Spawning svchost.osl (Service Host)...");
-system::spawn("C:\\\\ObsidianOS\\\\System32\\\\svchost.osl", "");
-wait(100);
-system::boot_log("services: svchost.osl started. Service Control Manager ready.");
-while (true) { wait(5000); }
-`
-  ],
-  [
-    'C:\\ObsidianOS\\System32\\svchost.osl',
-    'svchost.osl',
-    'C:\\ObsidianOS\\System32',
-    `system::log("[svchost] Service Host: Local System starting...");
-system::register_critical("SERVICE_HOST_DIED", "Service Host process terminated unexpectedly.", "svchost.osl", "0x000000D1");
-system::declare_dependency("services.osl");
-system::boot_log("svchost: Registered as critical, depends on services.");
-system::boot_log("svchost: Hosting system services...");
+system::boot_log("wininit: services.obx started.");
 while (true) { wait(5000); }
 `
   ],

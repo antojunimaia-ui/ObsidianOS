@@ -1,18 +1,20 @@
 import { useState, useEffect } from 'react';
 import { useProcessManager } from '../../stores/processManager';
 import kernel from '../../core/kernel';
+import type { ServiceEntry } from '../../core/kernel/types';
 import './TaskManager.css';
 
 export default function TaskManagerApp({}: { windowId: string }) {
   const { processes, terminateProcess } = useProcessManager();
   const [res, setRes] = useState(kernel.resources);
   const [selectedPid, setSelectedPid] = useState<number | null>(null);
-  const [activeTab, setActiveTab] = useState<'processes' | 'performance' | 'details'>('processes');
+  const [activeTab, setActiveTab] = useState<'processes' | 'performance' | 'details' | 'services'>('processes');
   const [cpuHistory, setCpuHistory] = useState<number[]>(new Array(60).fill(0));
   const [memHistory, setMemHistory] = useState<number[]>(new Array(60).fill(0));
   const [showWarning, setShowWarning] = useState<number | null>(null);
   const [showRunTask, setShowRunTask] = useState(false);
   const [runTaskCmd, setRunTaskCmd] = useState('');
+  const [services, setServices] = useState<ServiceEntry[]>(kernel.getAllServices());
 
   // Performance Monitoring Loop — 1 sample/second para o histórico (60s de janela)
   useEffect(() => {
@@ -40,6 +42,15 @@ export default function TaskManagerApp({}: { windowId: string }) {
     return () => { unsubCpu(); unsubMem(); };
   }, []);
 
+  // Espelho reativo dos servicos (fonte: ResourceManager via kernel)
+  useEffect(() => {
+    const refresh = () => setServices(kernel.getAllServices());
+    const unsubChange = kernel.on('serviceChange', refresh);
+    const unsubReset = kernel.on('reset', refresh);
+    refresh();
+    return () => { unsubChange(); unsubReset(); };
+  }, []);
+
   const handleEndTask = (pid: number) => {
     const proc = processes.find(p => p.pid === pid);
     if (!proc) return;
@@ -58,7 +69,7 @@ export default function TaskManagerApp({}: { windowId: string }) {
     if (!runTaskCmd) return;
     // Command execution logic
     const name = runTaskCmd.toLowerCase().trim();
-    if (name === 'explorer.obx' || name === 'explorer') {
+    if (name === 'explorer.obx' || name === 'explorer.osl' || name === 'explorer') {
       useProcessManager.getState().createProcess('explorer.obx', 'Windows Explorer', '📁');
     } else if (name === 'regedit' || name === 'regedit.obx') {
        // Ideally we'd trigger the window opening here.
@@ -110,6 +121,7 @@ export default function TaskManagerApp({}: { windowId: string }) {
         <button className={`tm-tab ${activeTab === 'processes' ? 'active' : ''}`} onClick={() => setActiveTab('processes')}>Processos</button>
         <button className={`tm-tab ${activeTab === 'performance' ? 'active' : ''}`} onClick={() => setActiveTab('performance')}>Desempenho</button>
         <button className={`tm-tab ${activeTab === 'details' ? 'active' : ''}`} onClick={() => setActiveTab('details')}>Detalhes</button>
+        <button className={`tm-tab ${activeTab === 'services' ? 'active' : ''}`} onClick={() => setActiveTab('services')}>Serviços</button>
       </div>
 
       {/* Content */}
@@ -253,6 +265,64 @@ export default function TaskManagerApp({}: { windowId: string }) {
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {activeTab === 'services' && (
+        <div className="tm-content">
+          <table className="tm-table">
+            <thead>
+              <tr>
+                <th>Serviço</th>
+                <th>Exibição</th>
+                <th>Status</th>
+                <th>Início</th>
+                <th>PID</th>
+                <th>Ações</th>
+              </tr>
+            </thead>
+            <tbody>
+              {services.map(s => (
+                <tr key={s.name} className="tm-row">
+                  <td><span className="tm-proc-icon">⚙️</span> {s.name}</td>
+                  <td>{s.displayName || s.name}</td>
+                  <td>
+                    <span className={`tm-status ${s.status}`}>
+                      {s.status === 'running' ? 'Em execução' : s.status === 'starting' ? 'Iniciando' : s.status === 'stopping' ? 'Parando' : s.status === 'failed' ? 'Falhou' : 'Parado'}
+                    </span>
+                  </td>
+                  <td>{s.startType}</td>
+                  <td>{s.pid ?? '—'}</td>
+                  <td>
+                    <div className="tm-svc-actions">
+                      <button
+                        className="tm-svc-btn"
+                        disabled={s.status === 'running' || s.status === 'starting'}
+                        onClick={() => kernel.scmCommand('start', s.name)}
+                      >
+                        Iniciar
+                      </button>
+                      <button
+                        className="tm-svc-btn danger"
+                        disabled={s.status !== 'running'}
+                        onClick={() => kernel.scmCommand('stop', s.name)}
+                      >
+                        Parar
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+              {services.length === 0 && (
+                <tr>
+                  <td colSpan={6}>Nenhum serviço registrado pelo SCM.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+          <div className="tm-footer">
+            <span className="tm-svc-hint">Serviços são configurados em HKLM\SYSTEM\CurrentControlSet\Services e gerenciados pelo services.obx (SCM).</span>
+          </div>
         </div>
       )}
     </div>
